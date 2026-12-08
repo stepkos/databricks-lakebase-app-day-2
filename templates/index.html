@@ -139,6 +139,84 @@
     }
     .delete-btn:hover { background: var(--danger); color: #fff; }
     .delete-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    textarea {
+      width: 100%;
+      padding: 10px 12px;
+      margin-top: 6px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 14px;
+      font-family: inherit;
+      resize: vertical;
+      min-height: 60px;
+      transition: border-color 0.15s ease;
+    }
+    textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+    }
+
+    .search-status {
+      margin-top: 14px;
+      font-size: 13px;
+      color: var(--muted);
+      white-space: pre-wrap;
+    }
+    .search-status:empty { display: none; }
+
+    .search-section-title {
+      margin-top: 22px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .search-hit {
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 14px;
+    }
+    .search-hit:last-child { border-bottom: none; }
+    .search-hit .hit-meta {
+      display: flex;
+      gap: 10px;
+      align-items: baseline;
+      flex-wrap: wrap;
+    }
+    .search-hit .hit-title {
+      font-weight: 600;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .search-hit .hit-title:hover { text-decoration: underline; }
+    .search-hit .similarity {
+      font-size: 12px;
+      color: var(--accent);
+      font-weight: 600;
+      background: rgba(79, 70, 229, 0.08);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+    .search-hit .hit-sub {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .search-hit .chunk-text {
+      margin-top: 6px;
+      font-size: 13px;
+      color: var(--text);
+      background: #f6f7fb;
+      border-radius: 8px;
+      padding: 10px 12px;
+      line-height: 1.5;
+      max-height: 160px;
+      overflow: hidden;
+    }
   </style>
 </head>
 <body>
@@ -168,6 +246,18 @@
       </thead>
       <tbody id="watchlist-body"></tbody>
     </table>
+  </div>
+
+  <div class="card">
+    <form id="search-form">
+      <label for="search-prompt">Semantic news search</label>
+      <textarea id="search-prompt" name="prompt" placeholder="e.g. How is AI affecting gaming stocks?" required></textarea>
+      <button type="submit">Search news</button>
+    </form>
+    <p class="hint">Your prompt is embedded and matched by cosine similarity against news documents and article chunks stored in Lakebase (pgvector). The first search may take up to a minute while the embedding model loads.</p>
+
+    <div class="search-status" id="search-status"></div>
+    <div id="search-results"></div>
   </div>
 
   <script>
@@ -263,7 +353,94 @@
       }
     });
 
+    // ---- Semantic (vector) news search ----
+    const searchForm = document.getElementById("search-form");
+    const searchStatusEl = document.getElementById("search-status");
+    const searchResultsEl = document.getElementById("search-results");
+
+    function similarityPct(sim) {
+      return (Number(sim) * 100).toFixed(1) + "% match";
+    }
+
+    function renderDocuments(docs) {
+      const wrap = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "search-section-title";
+      title.textContent = "Top documents (" + docs.length + ")";
+      wrap.appendChild(title);
+
+      docs.forEach((doc) => {
+        const hit = document.createElement("div");
+        hit.className = "search-hit";
+        const published = doc.published_utc ? new Date(doc.published_utc).toLocaleDateString() : "-";
+        hit.innerHTML = `
+          <div class="hit-meta">
+            <span class="hit-title">${doc.title || "(untitled)"}</span>
+            <span class="similarity">${similarityPct(doc.similarity)}</span>
+          </div>
+          <div class="hit-sub">${doc.ticker || "-"} · ${published}</div>
+        `;
+        wrap.appendChild(hit);
+      });
+      return wrap;
+    }
+
+    function renderChunks(chunks) {
+      const wrap = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "search-section-title";
+      title.textContent = "Top chunks (" + chunks.length + ")";
+      wrap.appendChild(title);
+
+      chunks.forEach((chunk) => {
+        const hit = document.createElement("div");
+        hit.className = "search-hit";
+        const link = chunk.article_url
+          ? `<a class="hit-title" href="${chunk.article_url}" target="_blank" rel="noopener">${chunk.article_title || "(untitled article)"}</a>`
+          : `<span class="hit-title">${chunk.article_title || "(untitled article)"}</span>`;
+        const text = chunk.chunk_text || "";
+        hit.innerHTML = `
+          <div class="hit-meta">
+            ${link}
+            <span class="similarity">${similarityPct(chunk.similarity)}</span>
+          </div>
+          <div class="hit-sub">${chunk.ticker || "-"} · chunk #${chunk.chunk_index}</div>
+          <div class="chunk-text">${text.slice(0, 500)}${text.length > 500 ? "…" : ""}</div>
+        `;
+        wrap.appendChild(hit);
+      });
+      return wrap;
+    }
+
+    searchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const prompt = document.getElementById("search-prompt").value.trim();
+      if (!prompt) return;
+
+      searchResultsEl.innerHTML = "";
+      searchStatusEl.textContent = "Searching (embedding your prompt and matching vectors)…";
+
+      try {
+        const resp = await fetch("/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: prompt, top_k: 5 }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          searchStatusEl.textContent = "Error: " + (data.error || resp.statusText);
+          return;
+        }
+        searchStatusEl.textContent = `"${data.prompt}" — matched with ${data.model}`;
+        searchResultsEl.appendChild(renderDocuments(data.documents || []));
+        searchResultsEl.appendChild(renderChunks(data.chunks || []));
+      } catch (err) {
+        searchStatusEl.textContent = "Request failed: " + err;
+      }
+    });
+
     loadWatchlist();
   </script>
+
 </body>
 </html>

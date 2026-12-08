@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # Ingest Ticker News -> Vector Embeddings (Lakebase)
 # MAGIC
@@ -32,11 +36,43 @@
 
 # DBTITLE 1,Install all required packages
 # MAGIC %pip uninstall -y psycopg2 psycopg2-binary
-# MAGIC %pip install -q 'databricks-sdk>=0.118.0' sentence-transformers trafilatura requests pandas
+# MAGIC %pip install -q 'databricks-sdk>=0.118.0' psycopg pg8000 sentence-transformers trafilatura requests pandas
 
 # COMMAND ----------
 
 dbutils.library.restartPython()
+
+# COMMAND ----------
+
+# Compatibility shim: the notebook's "psycopg2" code runs on a driver
+# that doesn't bundle its own OpenSSL (avoids the SIGABRT kernel crash)
+import sys, types
+
+try:
+    import psycopg                       # psycopg 3, uses the system libpq
+    connect = psycopg.connect
+    DRIVER = f"psycopg {psycopg.__version__}"
+except ImportError:
+    import pg8000.dbapi                  # pure-Python fallback
+    def connect(host, port, dbname, user, password, sslmode=None, connect_timeout=None):
+        return pg8000.dbapi.connect(host=host, port=int(port), database=dbname,
+                                    user=user, password=password,
+                                    ssl_context=True, timeout=connect_timeout)
+    DRIVER = "pg8000"
+
+def execute_values(cur, sql, rows, template=None, page_size=100):
+    # psycopg2's execute_values -> plain executemany
+    cur.executemany(sql.replace("VALUES %s", "VALUES " + template), rows)
+
+shim = types.ModuleType("psycopg2")
+shim.connect = connect
+extras = types.ModuleType("psycopg2.extras")
+extras.execute_values = execute_values
+shim.extras = extras
+sys.modules["psycopg2"] = shim
+sys.modules["psycopg2.extras"] = extras
+
+print("Using", DRIVER, "in place of psycopg2")
 
 # COMMAND ----------
 
@@ -203,6 +239,10 @@ except Exception as e:
 # MAGIC    - Replace `{{EMBEDDING_DIM}}` with your model's dimension (e.g., 384)
 # MAGIC
 # MAGIC This notebook uses psycopg2 with OAuth token authentication for all database operations.
+
+# COMMAND ----------
+
+print(EMBEDDING_DIM)
 
 # COMMAND ----------
 

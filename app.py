@@ -12,6 +12,7 @@ Deploy as a Databricks App using app.yaml.
 import logging
 import os
 import re
+import threading
 
 import requests
 from databricks.sdk import WorkspaceClient
@@ -29,6 +30,15 @@ _w = WorkspaceClient()
 TABLE_NAME = os.environ.get("MASSIVE_TABLE_NAME", "massive_records")
 WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "watchlist")
 NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "ticker_news_documents")
+EMBEDDINGS_TABLE_NAME = os.environ.get("EMBEDDINGS_TABLE_NAME", "ticker_news_embeddings")
+CHUNK_EMBEDDINGS_TABLE_NAME = os.environ.get(
+    "CHUNK_EMBEDDINGS_TABLE_NAME", "ticker_news_chunk_embeddings"
+)
+# MUST match the model used by notebooks/ingest_ticker_news_embeddings, or the
+# query vector lands in a different embedding space and results are garbage.
+EMBEDDING_MODEL_NAME = os.environ.get(
+    "EMBEDDING_MODEL_NAME", "sentence-transformers/all-MiniLM-L6-v2"
+)
 
 # Tickers to fetch news for by default (comma-separated), e.g. "AAPL,MSFT,GOOGL"
 DEFAULT_NEWS_TICKERS = [
@@ -404,6 +414,96 @@ def _upsert_news_batch(ticker: str, articles: list[dict]) -> int:
                 count += 1
             conn.commit()
     return count
+
+
+# ---------------------------------------------------------------------------
+# Semantic (vector) search over the news embeddings in Lakebase
+# ---------------------------------------------------------------------------
+
+# The embedding model is ~500MB of RAM and takes ~30-60s to download/load, so
+# it is lazily loaded on the FIRST /search request and then reused (guarded by
+# a lock so concurrent first requests don't race to load it twice).
+_embedding_model = None
+_embedding_model_lock = threading.Lock()
+
+
+def _get_embedding_model():
+    """Load the SentenceTransformer model once, then cache it in-process."""
+    global _embedding_model
+    if _embedding_model is None:
+        with _embedding_model_lock:
+            if _embedding_model is None:
+                from sentence_transformers import SentenceTransformer
+
+                logger.info("Loading embedding model %s (first request only)...", EMBEDDING_MODEL_NAME)
+                _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+                logger.info("Embedding model loaded.")
+    return _embedding_model
+
+
+def _embed_prompt(prompt: str) -> str:
+    """Embed a user prompt and return it as a pgvector text literal '[v1,v2,...]'."""
+    model = _get_embedding_model()
+    vector = model.encode(prompt).tolist()
+    return "[" + ",".join(str(float(x)) for x in vector) + "]"
+
+
+@app.route("/search", methods=["POST"])
+def semantic_search():
+    """
+    Vector lookup endpoint: embed the user's prompt with the SAME model used
+    for ingestion (all-MiniLM-L6-v2, 384 dims), then find the most similar
+    news DOCUMENTS (title+description embeddings) and article CHUNKS (body
+    text embeddings) in Lakebase via pgvector cosine similarity (<=>).
+
+    Body (JSON): {"prompt": "How is AI affecting gaming stocks?", "top_k": 5}
+    """
+    body = request.json if request.is_json else {}
+    prompt = (body.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify({"error": "prompt is required"}), 400
+
+    try:
+        top_k = max(1, min(int(body.get("top_k", 5)), 20))
+    except (TypeError, ValueError):
+        return jsonify({"error": "top_k must be an integer"}), 400
+
+    vec_literal = _embed_prompt(prompt)
+
+    # Top documents by title+description embedding similarity.
+    documents = lakebase.run_query(
+        f"""
+        SELECT id, ticker, title, published_utc,
+               1 - (embedding <=> %s::vector) AS similarity
+        FROM {EMBEDDINGS_TABLE_NAME}
+        ORDER BY embedding <=> %s::vector
+        LIMIT %s
+        """,
+        (vec_literal, vec_literal, top_k),
+    )
+
+    # Top body-text chunks, joined back to their parent article for context.
+    chunks = lakebase.run_query(
+        f"""
+        SELECT c.id, c.article_id, c.ticker, c.chunk_index, c.chunk_text,
+               d.title AS article_title, d.article_url,
+               1 - (c.embedding <=> %s::vector) AS similarity
+        FROM {CHUNK_EMBEDDINGS_TABLE_NAME} c
+        LEFT JOIN {NEWS_TABLE_NAME} d ON d.id = c.article_id
+        ORDER BY c.embedding <=> %s::vector
+        LIMIT %s
+        """,
+        (vec_literal, vec_literal, top_k),
+    )
+
+    return jsonify(
+        {
+            "prompt": prompt,
+            "model": EMBEDDING_MODEL_NAME,
+            "documents": documents,
+            "chunks": chunks,
+        }
+    )
 
 
 if __name__ == '__main__':

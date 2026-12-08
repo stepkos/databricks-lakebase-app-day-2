@@ -5,3 +5,6 @@ sqlalchemy>=2.0.30
 flask>=3.0.3
 requests>=2.32.3
 python-dotenv>=1.0.1
+# CPU-only torch wheels (the default PyPI linux wheels bundle CUDA, ~2GB)
+--extra-index-url https://download.pytorch.org/whl/cpu
+sentence-transformers>=3.0.0
